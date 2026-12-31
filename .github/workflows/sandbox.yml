@@ -1,0 +1,87 @@
+# Every day: is there a new official Luau? Then build the engine for Synapse's Sandbox, test it, sign it and put it here.
+# The source is private and this log is public. So: nothing of it is printed, not even when a step fails, only the finished
+# engine is kept, and the key that reads the source is gone before anything is built. Never run this for pull requests.
+name: Sandbox Luau
+on:
+  schedule: [{ cron: '23 5 * * *' }]
+  workflow_dispatch:
+permissions: {}
+concurrency: sandbox
+defaults: { run: { shell: bash } }
+jobs:
+  look:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs: { fresh: '${{ steps.look.outputs.fresh }}' }
+    steps:
+      - id: look
+        run: |
+          new=$(curl -sfL --retry 3 -o /dev/null -w '%{url_effective}' https://github.com/luau-lang/luau/releases/latest); new=${new##*/}
+          [[ $new =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || { echo "::error::Not a version"; exit 1; }
+          git clone -q --depth 1 "https://github.com/$GITHUB_REPOSITORY" page
+          have=0.0; [ ! -f page/sandbox.json ] || have=$(jq -r '.note | fromjson | .luau' page/sandbox.json)
+          echo "Luau here: $have, newest: $new"
+          if [ "$have" != "$new" ] && [ "$(printf '%s\n' "$have" "$new" | sort -V | tail -1)" = "$new" ]; then echo fresh=yes; else echo fresh=no; fi >> "$GITHUB_OUTPUT"
+  build:
+    needs: look
+    if: needs.look.outputs.fresh == 'yes'
+    runs-on: ubuntu-24.04
+    environment: build
+    timeout-minutes: 30
+    steps:
+      - &source
+        name: Get the source
+        env: { SOURCE_KEY: '${{ secrets.SOURCE_KEY }}' }
+        run: |
+          get() (
+            umask 077; printf '%s\n' "$SOURCE_KEY" > "$RUNNER_TEMP/key"; unset SOURCE_KEY
+            echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$RUNNER_TEMP/hosts"
+            export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$RUNNER_TEMP/hosts -o StrictHostKeyChecking=yes"
+            git clone -q --depth 1 --filter=blob:none --no-checkout git@github.com:dimsumaddiction/libsx-source.git src &&
+            git -C src sparse-checkout set --no-cone /sandbox_engine/ /tests/sandbox/ /tools/update_luau.py '/libsx_library/sandbox*' /libsx_library/app_sandbox_engine.js '/libsx_library/assets/sandbox.*' /libsx_library/third_party/luau/ /libsx_library/third_party/nlohmann/ &&
+            git -C src checkout -q
+          )
+          if get > /dev/null 2>&1; then good=yes; else good=no; fi
+          rm -rf "$RUNNER_TEMP/key" src/.git
+          [ $good = yes ] || { echo "::error::Couldn't get the source"; exit 1; }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: 24 }
+      - name: Build and test
+        working-directory: src
+        run: |
+          quiet() { local what=$1; shift; "$@" > /dev/null 2>&1 && echo "ok: $what" || { echo "::error::Failed: $what. The details aren't shown, because this log is public."; exit 1; }; }
+          quiet "get Luau" python3 tools/update_luau.py --source
+          quiet "get the compiler" docker pull -q emscripten/emsdk@sha256:b65cf3fb6a6737d45401458342164e1e5a1f20b5917bc4dc6c445bae6a0f10c1
+          quiet "build" docker run --rm --network none -v "$PWD:/src" -w /src emscripten/emsdk@sha256:b65cf3fb6a6737d45401458342164e1e5a1f20b5917bc4dc6c445bae6a0f10c1 python3 sandbox_engine/build.py emcc
+          quiet "tests" node tests/sandbox/check.mjs
+          quiet "tests against tricks" node tests/sandbox/tricks.mjs
+          mkdir ../engine; cp libsx_library/assets/sandbox.wasm libsx_library/assets/sandbox.json ../engine/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: engine, path: engine, if-no-files-found: error, retention-days: 1 }
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    environment: publish
+    timeout-minutes: 10
+    permissions: { contents: write }
+    steps:
+      - *source
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: 24 }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: engine, path: engine }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { path: page }
+      - name: Sign
+        env: { SANDBOX_KEY: '${{ secrets.SANDBOX_KEY }}' }
+        run: node src/sandbox_engine/sign.mjs engine/sandbox.wasm engine/sandbox.json page > /dev/null 2>&1 || { echo "::error::Signing failed. The details aren't shown, because this log is public."; exit 1; }
+      - name: Put it online
+        working-directory: page
+        run: |
+          git config user.name dimsumaddiction
+          git config user.email 99870329+dimsumaddiction@users.noreply.github.com
+          git add sandbox.json 'sandbox-*.wasm'
+          git status --short
+          git commit -qm "Luau $(jq -r '.note | fromjson | .luau' sandbox.json)"
+          git push -q
